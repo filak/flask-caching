@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-    flask_caching.backends.filesystem_msgspec
-    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+flask_caching.backends.filesystem_msgspec
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-    FileSystemCache backend using msgspec for serialization
-    (optionally with zlib compression).
+FileSystemCache backend using msgspec for serialization
+(optionally with zlib compression).
 
-    Based on FileSystemCacheGzJson (custom MOD).
+Based on FileSystemCacheGzJson (custom MOD).
 """
+
 import errno
 import logging
 import mmh3
 import os
 import stat
 import sys
+import tempfile
 import zlib
 from time import time
 
@@ -37,12 +39,15 @@ class FileSystemCacheMsgspec(BaseCache):
         cache_dir,
         threshold=500,
         default_timeout=300,
+        ignore_delete_many_errors=False,
         mode=0o600,
         ignore_errors=False,
         compress=False,
         compress_level=6,
     ):
-        super(FileSystemCacheMsgspec, self).__init__(default_timeout)
+        super(FileSystemCacheMsgspec, self).__init__(
+            default_timeout, ignore_delete_many_errors=ignore_delete_many_errors
+        )
         self._path = cache_dir
         self._threshold = threshold
         self._mode = mode
@@ -102,14 +107,12 @@ class FileSystemCacheMsgspec(BaseCache):
 
     def _list_dir(self):
         mgmt_files = [
-            self._get_filename(name).split("/")[-1]
-            for name in (self._fs_count_file,)
+            os.path.basename(self._get_filename(name)) for name in (self._fs_count_file,)
         ]
         return [
             os.path.join(self._path, fn)
             for fn in os.listdir(self._path)
-            if not fn.endswith(self._fs_transaction_suffix)
-            and fn not in mgmt_files
+            if not fn.endswith(self._fs_transaction_suffix) and fn not in mgmt_files
         ]
 
     # ---------------------------
@@ -185,15 +188,16 @@ class FileSystemCacheMsgspec(BaseCache):
 
         timeout = self._normalize_timeout(timeout)
         filename = self._get_filename(key)
-        tmpname = filename + ".__tmp"
         data = self._serialize([timeout, value])
 
+        tmpname = None
         try:
-            with open(tmpname, "wb") as f:
+            with tempfile.NamedTemporaryFile(
+                dir=self._path, suffix=self._fs_transaction_suffix, delete=False
+            ) as f:
+                tmpname = f.name
                 f.write(data)
             is_new_file = not os.path.exists(filename)
-            if not is_new_file:
-                os.remove(filename)
             os.replace(tmpname, filename)
             if sys.platform == "win32":
                 os.chmod(filename, stat.S_IWRITE)
@@ -202,10 +206,12 @@ class FileSystemCacheMsgspec(BaseCache):
         except Exception as exc:
             logger.error("set key %r -> %s", key, exc)
             return False
-        else:
-            if not mgmt_element and is_new_file:
-                self._update_count(delta=1)
-            return True
+        finally:
+            if tmpname is not None and os.path.exists(tmpname):
+                os.remove(tmpname)
+        if not mgmt_element and is_new_file:
+            self._update_count(delta=1)
+        return True
 
     def add(self, key, value, timeout=None):
         filename = self._get_filename(key)
